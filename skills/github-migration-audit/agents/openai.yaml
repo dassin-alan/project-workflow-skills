@@ -1,0 +1,4 @@
+interface:
+  display_name: "GitHub Migration Audit"
+  short_description: "Compare Git snapshots and flag publication risks"
+  default_prompt: "Use $github-migration-audit to compare my approved snapshot with a restored clone."
