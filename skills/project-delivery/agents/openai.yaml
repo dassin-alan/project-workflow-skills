@@ -1,3 +1,4 @@
 interface:
   display_name: "研发交付"
   short_description: "完成软件改动和工程验收，核实本地运行、真实环境和发布条件"
+  default_prompt: "使用 $project-delivery 复现并修复导出失败，记录本次候选的测试结果和未覆盖的环境。"

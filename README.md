@@ -37,3 +37,13 @@ python -m unittest discover -s tests
 退出码 0 表示当前检查通过，1 表示有待审项，2 表示检查未完成。审核不覆盖未提交改动、全部提交历史或素材授权。更多用法见[核验说明](skills/github-migration-audit/SKILL.md)。
 
 [MIT 许可证](LICENSE)
+
+## 用一次交接试跑
+
+先看[工作流](docs/workflows.md)，再按[验收说明](docs/verification.md)选择需要的证据。使用[本地定制指南](docs/customization.md)让项目路径和个人规则留在本机。
+
+- [交接示例](examples/project-handoff.md)展示怎样区分两个文件相同的副本。
+- [验收示例](examples/delivery-report.md)分别记录真实依赖、模拟结果和未执行项。
+- [迁移示例](examples/migration-review.md)解释权限位和换行差异。
+
+[更新记录](CHANGELOG.md)

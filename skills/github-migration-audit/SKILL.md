@@ -37,3 +37,16 @@ python scripts/audit.py --repo /path/to/restored --github example/demo --branch 
 ## 交付
 
 按范围报告退出码、文件数、分支和差异类别。`0 / PASS` 代表本次检查未发现问题，`1 / REVIEW` 代表有待核项，`2 / UNKNOWN` 代表输入、Git 或远端查询未完成。单独列出没有检查的历史、运行测试与人工验收。不得输出私密内容，遇到不确定性保留原件。
+
+## 文件一致与提交一致
+
+新版清单包含 `modes` 和文本的 `lf_sha256`。默认比较原字节并在可用时比较模式。`mode-changed` 表示可执行位变化。`line-endings` 表示仅将 CRLF 转换为 LF 后摘要相同，仍返回 REVIEW。旧清单只有 `files` 时只可比较内容。`lfs-pointer` 只标识指针，实际大对象可用性需要另行核实。
+
+```sh
+python scripts/audit.py --repo /path/to/restored --baseline /safe/approved.json --strict-ref
+python scripts/audit.py --repo /path/to/restored --noreply --redact
+```
+
+- `--strict-ref` 同时要求本地分支名和提交与基线一致。分离 HEAD 或旧清单缺失引用信息时返回 UNKNOWN。`--branch` 指定 GitHub 端的目标，两者分别核对。
+- `--redact` 将有效报告压缩为状态、条目数、分类计数。出错时只给状态和错误类别。该结果不能用作基线。完整模式会隐藏匹配敏感规则的文件名，其他名称仍可能包含个人信息。
+- GitHub 失败按认证、权限、限流、网络、资源不存在或无权查看分类。404 无法证明仓库不存在。遇到 UNKNOWN 先补证，不据此重新建仓或推送。

@@ -1,5 +1,6 @@
 """Read a committed Git snapshot and report differences without changing any ref."""
 import argparse
+from collections import Counter
 from hashlib import sha256
 import json
 import os
@@ -78,10 +79,14 @@ def markdown_issues(name, text, targets):
 def scan(root, commit):
     rows = list(entries(root, commit))
     files, flags = {}, []
+    modes, normalized = {}, {}
     targets = {name for name, *_ in rows}
     targets.update(str(p) for name, *_ in rows for p in PurePosixPath(name).parents)
     allowed = []
     for name, mode, oid, size in rows:
+        if sensitive(name):
+            flags.append({"rule": "sensitive-name"})
+            continue
         if mode not in (b"100644", b"100755"):
             rule = "symlink-or-submodule"
         elif PRIVATE.search(name):
@@ -89,6 +94,7 @@ def scan(root, commit):
         elif size < 0 or size > LIMIT:
             rule = "size-limit"
         else:
+            modes[name] = mode.decode("ascii")
             allowed.append((name, oid, size))
             continue
         flags.append({"path": name, "rule": rule})
@@ -114,6 +120,9 @@ def scan(root, commit):
                     if text is None or "\0" in text:
                         flags.append({"path": name, "rule": "binary-or-encoding"})
                         continue
+                    normalized[name] = sha256(data.replace(b"\r\n", b"\n")).hexdigest()
+                    if text.startswith("version https://git-lfs.github.com/spec/v1"):
+                        flags.append({"path": name, "rule": "lfs-pointer"})
                     for number, line in enumerate(text.splitlines(), 1):
                         for rule, pattern in RULES.items():
                             if pattern.search(line):
@@ -125,21 +134,48 @@ def scan(root, commit):
                 proc.stdin = None
         if proc.returncode:
             raise ValueError("blob reader failed")
-    return files, flags, len(rows)
+    return files, modes, normalized, flags, len(rows)
 
 
-def compare(files, path):
+def sensitive(value):
+    return any(pattern.search(value) for pattern in RULES.values())
+
+
+def valid_digest(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+
+def compare(files, modes, normalized, path, strict, branch, commit):
     baseline = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     expected = baseline["files"]
     if not isinstance(expected, dict) or not expected or any(
-            not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value)
-            for value in expected.values()):
+            sensitive(name) or not valid_digest(value) for name, value in expected.items()):
         raise ValueError("invalid baseline")
     if "fingerprint" in baseline and baseline["fingerprint"] != fingerprint(expected):
         raise ValueError("baseline fingerprint mismatch")
+    if strict:
+        if not branch or not isinstance(baseline["branch"], str) or not baseline["branch"]:
+            raise ValueError("branch required")
+        if not re.fullmatch(r"[a-f0-9]{40}(?:[a-f0-9]{24})?", baseline["head"]):
+            raise ValueError("commit required")
+        if baseline["branch"] != branch:
+            yield {"rule": "branch-mismatch"}
+        if baseline["head"] != commit:
+            yield {"rule": "head-mismatch"}
+    previous = baseline.get("modes")
+    if "modes" in baseline and (not isinstance(previous, dict) or previous.keys() != expected.keys()
+            or any(value not in ("100644", "100755") for value in previous.values())):
+        raise ValueError("invalid modes")
+    lf = baseline.get("lf_sha256", {})
+    if not isinstance(lf, dict) or not lf.keys() <= expected.keys() or not all(map(valid_digest, lf.values())):
+        raise ValueError("invalid normalization data")
     for name in sorted(expected.keys() | files.keys()):
+        if previous and name in previous and name in modes and previous[name] != modes[name]:
+            yield {"rule": "mode-changed", "path": name}
         if expected.get(name) != files.get(name):
             change = "added" if name not in expected else "missing" if name not in files else "changed"
+            if change == "changed" and name in lf and normalized.get(name) == lf[name]:
+                change = "line-endings"
             yield {"rule": change, "path": name}
 
 
@@ -147,14 +183,42 @@ def fingerprint(files):
     return sha256(json.dumps(files, sort_keys=True).encode()).hexdigest()
 
 
+class RemoteError(Exception):
+    """A short diagnostic that never includes gh output."""
+
+
+def api_error(stderr):
+    detail = (stderr or b"").decode("utf8", "replace").lower()
+    if "rate limit" in detail or "http 429" in detail:
+        return "rate-limit"
+    for code, label in [(401, "authentication"), (403, "forbidden"), (404, "not-found-or-private")]:
+        if f"http {code}" in detail:
+            return label
+    if "gh auth login" in detail:
+        return "authentication"
+    if any(s in detail for s in ("timeout", "timed out", "tls", "connect", "no such host", "resolve host")):
+        return "network"
+    return "github-api"
+
+
 def check_remote(repo, branch, visibility, commit):
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo) or any(p in (".", "..") for p in repo.split("/")):
         raise ValueError("expected owner/repo")
     run("git", "check-ref-format", "refs/heads/" + branch)
     def api(suffix):
-        return json.loads(run("gh", "api", "--hostname", "github.com", "repos/" + repo + suffix))
+        try:
+            return json.loads(run("gh", "api", "--hostname", "github.com", "repos/" + repo + suffix))
+        except subprocess.CalledProcessError as error:
+            raise RemoteError(api_error(error.stderr)) from None
+        except subprocess.TimeoutExpired:
+            raise RemoteError("network") from None
+        except FileNotFoundError:
+            raise RemoteError("gh-unavailable") from None
     info = api("")
     sha = api("/git/ref/heads/" + quote(branch, safe="/"))["object"]["sha"]
+    if not all(isinstance(x, str) and x and not sensitive(x)
+               for x in (branch, info["full_name"], info["visibility"], sha)):
+        raise RemoteError("invalid-response")
     result = {"repo": info["full_name"], "branch": branch, "visibility": info["visibility"], "head": sha}
     flags = []
     if result["repo"].casefold() != repo.casefold():
@@ -171,7 +235,10 @@ def audit(args):
     if not Path(top).samefile(args.repo):
         raise ValueError("expected a worktree root")
     commit = git(args.repo, "rev-parse", "--verify", "HEAD^{commit}").decode().strip()
-    files, flags, count = scan(args.repo, commit)
+    branch = git(args.repo, "branch", "--show-current").decode().strip()
+    if sensitive(branch) or (args.strict_ref and not args.baseline):
+        raise ValueError("invalid reference")
+    files, modes, normalized, flags, count = scan(args.repo, commit)
     if not count:
         flags.append({"rule": "empty-tree"})
     if args.noreply:
@@ -180,14 +247,19 @@ def audit(args):
                                        for email in identities):
             flags.append({"rule": "tip-email"})
     if args.baseline:
-        flags.extend(compare(files, args.baseline))
+        flags.extend(compare(files, modes, normalized, args.baseline, args.strict_ref, branch, commit))
     remote = None
     if args.github:
         remote, extra = check_remote(args.github, args.branch, args.visibility, commit)
         flags.extend(extra)
-    if git(args.repo, "rev-parse", "--verify", "HEAD").decode().strip() != commit:
+    if (git(args.repo, "rev-parse", "--verify", "HEAD").decode().strip() != commit
+            or git(args.repo, "branch", "--show-current").decode().strip() != branch):
         raise ValueError("HEAD moved")
-    return {"status": "REVIEW" if flags else "PASS", "head": commit, "tree_entries": count,
+    status = "REVIEW" if flags else "PASS"
+    if args.redact:
+        return {"status": status, "tree_entries": count, "counts": Counter(x["rule"] for x in flags)}
+    return {"status": status, "head": commit, "branch": branch, "tree_entries": count,
+            "modes": modes, "lf_sha256": normalized,
             "files": files, "fingerprint": fingerprint(files), "flags": flags, "github": remote}
 
 
@@ -195,6 +267,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--repo", type=Path, required=True)
     p.add_argument("--baseline", type=Path, help="Local JSON containing a files map of paths to SHA-256")
+    p.add_argument("--strict-ref", action="store_true", help="Require matching branch and HEAD in baseline")
+    p.add_argument("--redact", action="store_true", help="Report only status, entry count and findings by rule")
     p.add_argument("--noreply", action="store_true", help="Check author and committer of HEAD only")
     p.add_argument("--github", metavar="OWNER/REPO", help="Opt in to GitHub API reads via gh")
     p.add_argument("--visibility", choices=("public", "private", "internal"))
@@ -205,6 +279,8 @@ def main():
         p.error("--github, --branch and --visibility must be supplied together")
     try:
         result = audit(args)
+    except RemoteError as error:
+        result = {"status": "UNKNOWN", "error": str(error)}
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         result = {"status": "UNKNOWN", "error": type(error).__name__}
     print(json.dumps(result, sort_keys=True, indent=2))

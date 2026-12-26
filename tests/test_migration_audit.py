@@ -90,3 +90,83 @@ class AuditTests(unittest.TestCase):
             _, flags = audit.check_remote("test/example", "snapshot/example", "private", "tip")
         self.assertEqual([x["rule"] for x in flags], ["visibility-mismatch", "remote-head-mismatch"])
         self.assertEqual(api.call_args.args[-1], "repos/test/example/git/ref/heads/snapshot/example")
+
+    def baseline(self):
+        path = self.root.parent / "reference.json"
+        path.write_text(json.dumps(self.check()), encoding="utf8")
+        return path
+
+    def test_mode_only(self):
+        baseline = self.baseline()
+        self.git("update-index", "--chmod=+x", "town/map.md")
+        self.git("commit", "-qm", "Mode only")
+        report = self.check("--baseline", baseline, rc=1)
+        self.assertEqual(report["flags"], [{"rule": "mode-changed", "path": "town/map.md"}])
+
+    def test_identity_requires_explicit_opt_in(self):
+        baseline = self.baseline()
+        self.git("checkout", "-qb", "other")
+        self.git("commit", "--allow-empty", "-qm", "Same tree")
+        self.check("--baseline", baseline)
+        report = self.check("--baseline", baseline, "--strict-ref", rc=1)
+        self.assertEqual({v["rule"] for v in report["flags"]}, {"branch-mismatch", "head-mismatch"})
+
+    def test_crlf_is_reviewed(self):
+        baseline = self.baseline()
+        self.put("town/map.md", "Local map\r\n")
+        self.commit()
+        report = self.check("--baseline", baseline, rc=1)
+        self.assertEqual(report["flags"][0]["rule"], "line-endings")
+
+    def test_lfs_is_not_media(self):
+        self.put("media.ptr", "version https://git-lfs.github.com/spec/v1\noid sha256:" + "1"*64 + "\nsize 12\n")
+        self.commit()
+        result = self.check(rc=1)
+        self.assertIn({"rule":"lfs-pointer", "path":"media.ptr"}, result["flags"])
+
+    def test_redaction_omits_paths_and_ids(self):
+        self.put("personal.env.log", "synthetic")
+        self.commit()
+        result = self.check("--redact", rc=1)
+        self.assertEqual(set(result), {"status", "tree_entries", "counts"})
+        self.assertEqual(result["counts"], {"review-path": 1})
+
+    def test_old_manifest_still_loads(self):
+        baseline = self.baseline()
+        report = json.loads(baseline.read_text())
+        baseline.write_text(json.dumps({"files": report["files"]}))
+        self.check("--baseline", baseline)
+        self.check("--baseline", baseline, "--strict-ref", rc=2)
+
+    def test_api_failure_classes(self):
+        for detail, expected in [(b"HTTP 403", "forbidden"), (b"HTTP 404", "not-found-or-private"),
+                                 (b"HTTP 401", "authentication"), (b"HTTP 429", "rate-limit"),
+                                 (b"TLS handshake timeout", "network")]:
+            error = subprocess.CalledProcessError(1, "gh", stderr=detail)
+            with self.subTest(detail=detail), patch.object(audit, "run", side_effect=[b"", error]):
+                with self.assertRaises(audit.RemoteError) as context:
+                    audit.check_remote("org/repo", "main", "public", "tip")
+                self.assertEqual(str(context.exception), expected)
+
+    def test_no_secret_in_path_or_report(self):
+        dummy = "gh" + "p_" + "q" * 30
+        self.put("nested/" + dummy + ".txt", "synthetic")
+        self.commit()
+        report = self.check(rc=1)
+        self.assertNotIn(dummy, json.dumps(report))
+        self.assertIn("sensitive-name", [item["rule"] for item in report["flags"]])
+
+    def test_oversized_and_private_paths(self):
+        for name in (".ssh/config", "nested/.env.local", "cert.pem", "credentials.json"):
+            self.put(name, "synthetic")
+        self.put("large.dat", "a" * (audit.LIMIT + 1))
+        self.commit()
+        report = self.check("--redact", rc=1)
+        self.assertEqual(report["counts"], {"review-path": 4, "size-limit": 1})
+
+    def test_corrupt_modes_do_not_downgrade_check(self):
+        path = self.baseline()
+        report = json.loads(path.read_text())
+        report["modes"] = {}
+        path.write_text(json.dumps(report))
+        self.assertEqual(self.check("--baseline", path, rc=2)["status"], "UNKNOWN")
