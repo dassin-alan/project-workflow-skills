@@ -1,5 +1,7 @@
 # Project Workflow Skills
 
+[跨平台检出冲突与清单核验](docs/engineering.md) · [CI](https://github.com/dassin-alan/project-workflow-skills/actions/workflows/ci.yml)
+
 四个面向 Codex 的 Agent Skills，覆盖从接手项目、研发验收到创意成品交付及 GitHub 迁移核验的常见工作。每个 Skill 可独立安装。
 
 Four Chinese-language Agent Skills for project handoff, engineering delivery, creative production and GitHub migration audits.

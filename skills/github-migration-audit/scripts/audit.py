@@ -9,6 +9,7 @@ import posixpath
 import re
 import subprocess
 import sys
+import unicodedata
 from urllib.parse import quote, unquote
 
 
@@ -71,7 +72,10 @@ def markdown_issues(name, text, targets):
             dest = unquote(re.split(r"[?#]", raw, 1)[0])
             if not dest:
                 continue
-            target = posixpath.normpath(posixpath.join(posixpath.dirname(name), dest))
+            # Anchor a single leading slash at the repository root. Keep ".."
+            # above root visible to the target check instead of clamping it.
+            path = dest[1:] if dest.startswith("/") else posixpath.join(posixpath.dirname(name), dest)
+            target = posixpath.normpath(path)
             if target not in targets:
                 yield {"path": name, "rule": "broken-link", "line": number}
 
@@ -83,7 +87,18 @@ def scan(root, commit):
     targets = {name for name, *_ in rows}
     targets.update(str(p) for name, *_ in rows for p in PurePosixPath(name).parents)
     allowed = []
+    checkout_paths = {}
     for name, mode, oid, size in rows:
+        # A valid Git tree can lose a file on case-insensitive or normalizing
+        # volumes. Include implicit directories and never log either spelling.
+        for path in [name, *(str(parent) for parent in PurePosixPath(name).parents)]:
+            key = unicodedata.normalize("NFC", path.casefold())
+            if key in checkout_paths and checkout_paths[key] != path:
+                if checkout_paths[key] is not None:
+                    flags.append({"rule": "checkout-collision"})
+                    checkout_paths[key] = None
+            else:
+                checkout_paths[key] = path
         if sensitive(name):
             flags.append({"rule": "sensitive-name"})
             continue
@@ -145,8 +160,17 @@ def valid_digest(value):
     return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
 
 
+def unique_fields(pairs):
+    fields = {}
+    for name, value in pairs:
+        if name in fields:
+            raise ValueError("duplicate baseline field")
+        fields[name] = value
+    return fields
+
+
 def compare(files, modes, normalized, path, strict, branch, commit):
-    baseline = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+    baseline = json.loads(Path(path).read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
     expected = baseline["files"]
     if not isinstance(expected, dict) or not expected or any(
             sensitive(name) or not valid_digest(value) for name, value in expected.items()):

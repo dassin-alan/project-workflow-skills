@@ -48,6 +48,33 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(proc.returncode, rc, proc.stderr + proc.stdout)
         return json.loads(proc.stdout)
 
+    def test_root_links_and_unresolved_targets(self):
+        self.put("town/README.md", "[top](/guide%20file.md#intro)\n[map](/town/map.md?raw=1)\n"
+                "[absent](/town/missing.md)\n[above](/../town/map.md)\n[site](//example.test)\n")
+        self.commit()
+        report = self.check(rc=1)
+        self.assertEqual([(item["rule"], item["line"]) for item in report["flags"]],
+                         [("broken-link", 3), ("broken-link", 4)])
+
+    def test_repeated_baseline_keys_never_pass(self):
+        path = self.baseline()
+        raw = path.read_text()
+        for key in ("files", "town/map.md"):
+            with self.subTest(key=key):
+                token = json.dumps(key) + ":"
+                path.write_text(raw.replace(token, token + 'null, ' + token, 1))
+                self.assertEqual(self.check("--baseline", path, rc=2)["status"], "UNKNOWN")
+
+    def test_names_colliding_in_a_portable_checkout_require_review(self):
+        # Update only the test index, even on a case-insensitive volume.
+        oid = self.git("rev-parse", "HEAD:town/map.md").decode().strip()
+        self.git("-c", "core.ignorecase=false", "update-index", "--add", "--cacheinfo",
+                 "100644," + oid + ",town/MAP.md")
+        self.git("commit", "-qm", "case clash")
+        result = self.check("--redact", rc=1)
+        self.assertEqual(result["counts"], {"checkout-collision": 1})
+        self.assertNotIn("map.md", json.dumps(result).lower())
+
     def test_committed_bytes_only(self):
         before = self.check()
         self.put("town/map.md", "Uncommitted")
