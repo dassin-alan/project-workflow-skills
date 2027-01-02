@@ -49,3 +49,7 @@ python -m unittest discover -s tests
 - [迁移示例](examples/migration-review.md)解释权限位和换行差异。
 
 [更新记录](CHANGELOG.md)
+
+## 练习一次报告交接
+
+在仓库根目录运行 `python examples/handoff/check.py examples/handoff`。示例用合成的任务统计表演示构建和恢复两份记录应绑定同一份文件。复制 [样例](examples/handoff/handoff.json) 所在目录，在副本里改动结果表任意一个数字，或让恢复记录指向旧版本，再用副本路径运行。完整样例返回 PASS，漂移、缺项或重复记录返回 BLOCKED 和退出码 2。工具只核对清单与字节是否一致，无法证明填表人确实运行过构建，也不执行清单里的命令。
