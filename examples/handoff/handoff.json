@@ -1,0 +1,15 @@
+{
+  "candidate": "5562f3f016e0b3aa13dc2ebe3020c67f4477b10dc4f8e6acb52819befb5d708c",
+  "checks": [
+    {
+      "candidate": "5562f3f016e0b3aa13dc2ebe3020c67f4477b10dc4f8e6acb52819befb5d708c",
+      "name": "build",
+      "exit": 0
+    },
+    {
+      "candidate": "5562f3f016e0b3aa13dc2ebe3020c67f4477b10dc4f8e6acb52819befb5d708c",
+      "name": "restore",
+      "exit": 0
+    }
+  ]
+}
